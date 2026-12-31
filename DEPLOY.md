@@ -1,4 +1,36 @@
-# Deploying Wunderkammer's Discord Activity
+# Deploying the Discord Activities (Wunderkammer, OpenDorf, Column Inches)
+
+## Adding OpenDorf and Column Inches to the live service
+
+The service is live for Wunderkammer alone (`WK_CLIENT_ID`, …). The `multi-app` branch serves the
+three applications (`WK_APPS` in stack.yml; README.md, *Several games*), and Wunderkammer's
+requests go on exactly as before (its page sends its own Origin; a request that names no game is
+still Wunderkammer's). In this order; nothing is deployed until the user says so:
+
+1. The two new secrets (the files the user keeps; never in the repo, never printed):
+   ```sh
+   docker secret create discord_opendorf_secret /root/secrets/discord_opendorf_secret
+   docker secret create discord_columninches_secret /root/secrets/discord_columninches_secret
+   ```
+   (stack.yml names both; a deploy before they exist fails, and the old task keeps running.)
+2. Merge `multi-app` into `main`, build and deploy as in *1. The service* below. Then:
+   ```sh
+   curl -s https://wk-activity.fantasymaps.org/health     # ok
+   docker service logs wunderkammer-activity_web 2>&1 | tail -1   # three apps, each "secret present"
+   ```
+   and Wunderkammer in Discord still signs in and finds its table (its rooms are kept in memory:
+   a redeploy forgets the calls' tables, so redeploy between games, as ever).
+3. Lilienstern: append `https://1588129457246576693.discordsays.com` (OpenDorf) and
+   `https://1588129523227033714.discordsays.com` (Column Inches) to `LIL_ORIGINS` (*2.* below).
+4. Each game's site, then its Developer Portal (its own README, *Discord*): the URL mapping to
+   `wk-activity.fantasymaps.org` (`/act`), `/lil` → `lilienstern.fantasymaps.org`, `/` → the game.
+
+Rolling back: deploy the previous image with the previous stack.yml (git show main:stack.yml); the
+two extra secrets can stay.
+
+---
+
+# Wunderkammer's Discord Activity (as first deployed)
 
 Four pieces, in this order. Nothing here is deployed until the user says so.
 

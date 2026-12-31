@@ -33,8 +33,14 @@ the allowlist of hosts is Wunderkammer's collections).
 Configured with `WK_APPS`, comma-separated entries `<app id>:<secret file>[:img]`:
 
 ```
-WK_APPS=1588084298362261668:/run/secrets/discord_wunderkammer_secret:img,<OPENDORF_DISCORD_APP_ID>:/run/secrets/discord_opendorf_secret,<COLUMNINCHES_DISCORD_APP_ID>:/run/secrets/discord_columninches_secret
+WK_APPS=1588084298362261668:/run/secrets/discord_wunderkammer_secret:img,1588129457246576693:/run/secrets/discord_opendorf_secret,1588129523227033714:/run/secrets/discord_columninches_secret
 ```
+
+| Game | Application | Docker secret | URL mapping to this host |
+|---|---|---|---|
+| Wunderkammer | `1588084298362261668` | `discord_wunderkammer_secret` | `/wk` |
+| OpenDorf | `1588129457246576693` | `discord_opendorf_secret` | `/act` |
+| Column Inches | `1588129523227033714` | `discord_columninches_secret` | its own (`/act` suggested) |
 
 Each entry's origin is `https://<app id>.discordsays.com`. A third (fourth…) game is one more entry,
 one more Docker secret (stack.yml) and the game's URL mapping to this host. Without `WK_APPS` the

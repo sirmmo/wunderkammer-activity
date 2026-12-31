@@ -44,7 +44,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 APP_ID = "1588084298362261668"
-USER_AGENT = "WunderkammerActivity/1.0 (+https://ingmmo.com/wunderkammer/)"
+USER_AGENT = "WunderkammerActivity/1.1 (+https://ingmmo.com/)"
 
 
 def env(name: str, default: str) -> str:
