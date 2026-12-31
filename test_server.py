@@ -148,6 +148,47 @@ class ServiceTest(unittest.TestCase):
         # A stale code (Lilienstern closed the room) is forgotten; then Bob may set a new table.
         self.assertEqual(self.call("POST", "/room", {"room": room, "stale": "QWERT", "claim": True}, bob)[1], {"host": True})
 
+    def test_room_done(self):
+        """A call's game is over (`done`): its table is free again, and that room never becomes it again."""
+        r = server.Rooms(ttl=3600, lease=45, cap=10)
+        a, b = {"id": "1", "name": "A"}, {"id": "2", "name": "B"}
+        self.assertEqual(r.handle("ROOMROOM", a, {"claim": True}, now=0), {"host": True})
+        self.assertEqual(r.handle("ROOMROOM", a, {"code": "OLDRM"}, now=1), {"code": "OLDRM"})
+        # Bob's page sees the end: the table is free (no code, no wait), for anyone to set.
+        self.assertEqual(r.handle("ROOMROOM", b, {"done": "OLDRM"}, now=2), {})
+        self.assertEqual(r.handle("ROOMROOM", a, {}, now=3), {})
+        # A page that still names the finished room (a late `code`, an old page) cannot make it the call's again.
+        self.assertEqual(r.handle("ROOMROOM", a, {"code": "OLDRM"}, now=4), {"code": None})
+        self.assertEqual(r.handle("ROOMROOM", a, {}, now=5), {})
+        # Alice sets a new table; a late `done` of the old room (Carla's page, slower) leaves it alone.
+        self.assertEqual(r.handle("ROOMROOM", a, {"claim": True}, now=6), {"host": True})
+        self.assertEqual(r.handle("ROOMROOM", b, {"done": "OLDRM"}, now=7), {"wait": True, "host": "A"})
+        self.assertEqual(r.handle("ROOMROOM", a, {"code": "NEWRM"}, now=8), {"code": "NEWRM"})
+        self.assertEqual(r.handle("ROOMROOM", b, {"done": "OLDRM", "stale": "OLDRM"}, now=9), {"code": "NEWRM", "host": "A"})
+        # `done` and `claim` at once (the end screen's "set a new table" when the release was lost).
+        r.handle("ROOMROOM", a, {"done": "NEWRM"}, now=10)
+        self.assertEqual(r.handle("ROOMROOM", b, {"code": "NEWRM"}, now=11), {"code": None})
+        self.assertEqual(r.handle("ROOMROOM", b, {"claim": True}, now=12), {"host": True})
+        self.assertEqual(r.handle("ROOMROOM", b, {"code": "THIRD"}, now=13), {"code": "THIRD"})
+        self.assertEqual(r.handle("ROOMROOM", a, {"claim": True, "done": "THIRD"}, now=14), {"host": True})
+        # Only the latest finished rooms are remembered; nonsense is ignored.
+        for i in range(40):
+            r.handle("ROOMROOM", a, {"done": f"R{i:04d}"}, now=20)
+        self.assertEqual(len(r.rooms["ROOMROOM"]["done"]), server.Rooms.DONE_KEPT)
+        self.assertEqual(r.handle("ROOMROOM", a, {"done": 12}, now=21), {})
+        self.assertEqual(r.handle("ROOMROOM", a, {"done": "not a code!"}, now=22), {})
+        self.assertEqual(len(r.rooms["ROOMROOM"]["done"]), server.Rooms.DONE_KEPT)
+
+    def test_room_done_over_http(self):
+        alice = {"Authorization": "Bearer tok-alice"}
+        bob = {"Authorization": "Bearer tok-bob"}
+        room = "HGFEDCBA"
+        self.assertEqual(self.call("POST", "/room", {"room": room, "claim": True}, alice)[1], {"host": True})
+        self.assertEqual(self.call("POST", "/room", {"room": room, "code": "ENDED"}, alice)[1], {"code": "ENDED"})
+        # The game's page sends `stale` with `done`, so that a service without `done` frees the table too.
+        self.assertEqual(self.call("POST", "/room", {"room": room, "stale": "ENDED", "done": "ENDED"}, bob)[1], {})
+        self.assertEqual(self.call("POST", "/room", {"room": room, "code": "ENDED"}, alice)[1], {"code": None})
+
     def test_room_refusals(self):
         self.assertEqual(self.call("POST", "/room", {"room": "ABCDEFGH"})[0], 401)
         self.assertEqual(self.call("POST", "/room", {"room": "ABCDEFGH"}, {"Authorization": "Bearer nope"})[0], 401)

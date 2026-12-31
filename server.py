@@ -17,7 +17,9 @@ Routes:
   POST /room    {"room", ...}  Bearer     the call's room: which Lilienstern room code the people of
                                           one Activity instance play in (Lilienstern makes its own
                                           codes, so somebody must remember it): ask, claim the right
-                                          to set the table, say the room is open, or that it is gone
+                                          to set the table, say the room is open, that it is gone,
+                                          or that its game is over (`done`: the call's table is free
+                                          again, and that room never becomes it again)
   GET  /img/<host>/<path>                 an image of the game's open collections, from an
                                           allowlist of hosts and paths: GET only, image types only,
                                           a size cap, cached
@@ -192,6 +194,8 @@ class Limiter:
 class Rooms:
     """The calls' rooms: room id (from the Activity instance) -> the Lilienstern room it plays in."""
 
+    DONE_KEPT = 16   # the rooms of a call whose games are over, remembered (the latest)
+
     def __init__(self, ttl: int, lease: int, cap: int) -> None:
         self.ttl, self.lease, self.cap = ttl, lease, cap
         self.lock = threading.Lock()
@@ -203,7 +207,7 @@ class Rooms:
             del self.rooms[room]
             r = None
         if r is None:
-            r = {"code": None, "host": None, "host_name": "", "lease": 0.0, "touched": now}
+            r = {"code": None, "host": None, "host_name": "", "lease": 0.0, "touched": now, "done": []}
             self.rooms[room] = r
             while len(self.rooms) > self.cap:
                 self.rooms.popitem(last=False)
@@ -215,6 +219,16 @@ class Rooms:
         now = time.time() if now is None else now
         with self.lock:
             r = self._get(room, now)
+            done = body.get("done")
+            if isinstance(done, str) and LIL_CODE_RE.match(done):
+                # The call's game in that room is over: the call's table is free again, and that
+                # room is never the call's table again (a page that still names it is refused).
+                done_list = r.setdefault("done", [])
+                if done not in done_list:
+                    done_list.append(done)
+                    del done_list[:-self.DONE_KEPT]
+                if r["code"] == done:
+                    r.update(code=None, host=None, host_name="", lease=0.0)
             stale = body.get("stale")
             if isinstance(stale, str) and r["code"] and stale == r["code"]:
                 # The room is gone from Lilienstern (it closes rooms idle for hours): forget it.
@@ -222,8 +236,9 @@ class Rooms:
             code = body.get("code")
             if isinstance(code, str) and LIL_CODE_RE.match(code):
                 # The room is open. The one who set the table says so; anyone may, if nobody holds
-                # the lease (a host whose lease ran out while the dialog was open).
-                if r["code"] is None and (r["host"] in (None, user["id"]) or now > r["lease"]):
+                # the lease (a host whose lease ran out while the dialog was open). Never a room
+                # whose game is over.
+                if r["code"] is None and code not in r.get("done", ()) and (r["host"] in (None, user["id"]) or now > r["lease"]):
                     r.update(code=code, host=user["id"], host_name=user["name"], lease=0.0)
                 return {"code": r["code"]}
             if r["code"]:
