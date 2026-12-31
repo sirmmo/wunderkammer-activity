@@ -17,6 +17,10 @@ from email.message import Message
 import server
 
 SECRET = "test-secret-not-real"
+# Two more games' applications (placeholders: any id the service is configured with).
+OPENDORF = "200000000000000001"
+COLUMNS = "200000000000000002"
+SECRETS = {server.APP_ID: SECRET, OPENDORF: "opendorf-secret-not-real", COLUMNS: "columns-secret-not-real"}
 
 
 class FakeDiscord(BaseHTTPRequestHandler):
@@ -38,7 +42,7 @@ class FakeDiscord(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length", "0"))
         form = dict(x.split("=", 1) for x in self.rfile.read(n).decode().split("&"))
         FakeDiscord.seen.append(form)
-        if self.path != "/oauth2/token" or form.get("client_secret") != SECRET or form.get("grant_type") != "authorization_code":
+        if self.path != "/oauth2/token" or form.get("client_secret") != SECRETS.get(form.get("client_id")) or form.get("grant_type") != "authorization_code":
             return self.reply(401, {"error": "invalid_client"})
         if form.get("code") != "goodcode1234":
             return self.reply(400, {"error": "invalid_grant"})
@@ -219,6 +223,111 @@ class ServiceTest(unittest.TestCase):
 
     def test_health(self):
         self.assertEqual(self.call("GET", "/health")[:2], (200, b"ok"))
+
+
+class MultiAppTest(unittest.TestCase):
+    """Several games' applications in one service (WK_APPS): each its secret, origin and rooms."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.discord = start(ThreadingHTTPServer(("127.0.0.1", 0), FakeDiscord))
+        cls.files = {}
+        for app, secret in SECRETS.items():
+            fd, path = tempfile.mkstemp()
+            os.write(fd, (secret + "\n").encode())
+            os.close(fd)
+            cls.files[app] = path
+        cls.saved = {k: os.environ.get(k) for k in ("WK_APPS", "WK_ORIGINS", "WK_ADDR", "WK_DISCORD_API", "WK_CLIENT_SECRET_FILE")}
+        os.environ.pop("WK_ORIGINS", None)
+        os.environ.update({
+            "WK_ADDR": "127.0.0.1:0",
+            "WK_DISCORD_API": f"http://127.0.0.1:{cls.discord.server_address[1]}",
+            "WK_APPS": f"{server.APP_ID}:{cls.files[server.APP_ID]}:img, {OPENDORF}:{cls.files[OPENDORF]},{COLUMNS}:{cls.files[COLUMNS]}",
+        })
+        cls.cfg = server.Config()
+        cls.svc = start(server.serve(cls.cfg))
+        cls.base = f"http://127.0.0.1:{cls.svc.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.svc.shutdown()
+        cls.discord.shutdown()
+        for path in cls.files.values():
+            os.unlink(path)
+        for k, v in cls.saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    call = ServiceTest.call
+
+    @staticmethod
+    def origin(app):
+        return {"Origin": f"https://{app}.discordsays.com"}
+
+    def test_config(self):
+        self.assertEqual([a.id for a in self.cfg.apps], [server.APP_ID, OPENDORF, COLUMNS])
+        self.assertEqual(self.cfg.apps[1].origins, {f"https://{OPENDORF}.discordsays.com"})
+        self.assertEqual([a.img for a in self.cfg.apps], [True, False, False])
+        self.assertTrue(self.cfg.img)
+        for bad in ("", "123", "123:", "12 3:/x", "1:/a,1:/b", "1:/a:png"):
+            with self.assertRaises(ValueError, msg=bad):
+                server.parse_apps(bad)
+
+    def test_token_by_origin(self):
+        for app in (server.APP_ID, OPENDORF, COLUMNS):
+            s, b, _ = self.call("POST", "/token", {"code": "goodcode1234"}, self.origin(app))
+            self.assertEqual(s, 200, app)
+            self.assertEqual(b["access_token"], "tok-alice")
+            self.assertEqual(FakeDiscord.seen[-1]["client_id"], app)
+            self.assertEqual(FakeDiscord.seen[-1]["client_secret"], SECRETS[app])
+
+    def test_token_by_field(self):
+        s, _, _ = self.call("POST", "/token", {"code": "goodcode1234", "app": OPENDORF})
+        self.assertEqual(s, 200)
+        self.assertEqual(FakeDiscord.seen[-1]["client_id"], OPENDORF)
+        # No Origin and no field: the first application (Wunderkammer), as before.
+        self.assertEqual(self.call("POST", "/token", {"code": "goodcode1234"})[0], 200)
+        self.assertEqual(FakeDiscord.seen[-1]["client_id"], server.APP_ID)
+        # The field and the Origin must agree; an unknown application is refused.
+        self.assertEqual(self.call("POST", "/token", {"code": "goodcode1234", "app": COLUMNS}, self.origin(OPENDORF))[0], 400)
+        self.assertEqual(self.call("POST", "/token", {"code": "goodcode1234", "app": OPENDORF}, self.origin(OPENDORF))[0], 200)
+        self.assertEqual(self.call("POST", "/token", {"code": "goodcode1234", "app": "999"})[0], 400)
+        self.assertEqual(self.call("POST", "/token", {"code": "goodcode1234", "app": 5})[0], 400)
+        self.assertEqual(self.call("POST", "/token", {"code": "goodcode1234"}, self.origin("999"))[0], 403)
+
+    def test_rooms_apart(self):
+        alice = {"Authorization": "Bearer tok-alice"}
+        bob = {"Authorization": "Bearer tok-bob"}
+        room = "MULTAPP2"
+        wk = {**alice, **self.origin(server.APP_ID)}
+        od = {**bob, **self.origin(OPENDORF)}
+        self.assertEqual(self.call("POST", "/room", {"room": room, "claim": True}, wk)[1], {"host": True})
+        # The same room id in another game is another room: Bob may set his table there.
+        self.assertEqual(self.call("POST", "/room", {"room": room, "claim": True}, od)[1], {"host": True})
+        self.assertEqual(self.call("POST", "/room", {"room": room, "code": "WKWKW"}, wk)[1], {"code": "WKWKW"})
+        self.assertEqual(self.call("POST", "/room", {"room": room, "code": "ODODO"}, od)[1], {"code": "ODODO"})
+        self.assertEqual(self.call("POST", "/room", {"room": room}, {**bob, **self.origin(server.APP_ID)})[1], {"code": "WKWKW", "host": "Alice"})
+        self.assertEqual(self.call("POST", "/room", {"room": room, "app": OPENDORF}, alice)[1], {"code": "ODODO", "host": "bob"})
+        self.assertEqual(self.call("POST", "/room", {"room": room}, {**alice, **self.origin(COLUMNS)})[1], {})
+
+    def test_images_only_for_their_game(self):
+        path = "/img/evil.example/x.jpg"
+        self.assertEqual(self.call("GET", path)[0], 403)
+        s, b, _ = self.call("GET", "/img/images.metmuseum.org/CRDImages/x.jpg", headers=self.origin(OPENDORF))
+        self.assertEqual((s, b["error"]), (403, "this game has no images here"))
+        s, b, _ = self.call("GET", "/img/images.metmuseum.org/CRDImages/x.jpg", headers={"Referer": f"https://{COLUMNS}.discordsays.com/?frame_id=1"})
+        self.assertEqual(s, 403)
+
+    def test_one_game_without_images(self):
+        os.environ["WK_APPS"] = f"{OPENDORF}:{self.files[OPENDORF]}"
+        try:
+            cfg = server.Config()
+        finally:
+            os.environ["WK_APPS"] = f"{server.APP_ID}:{self.files[server.APP_ID]}:img,{OPENDORF}:{self.files[OPENDORF]},{COLUMNS}:{self.files[COLUMNS]}"
+        self.assertFalse(cfg.img, "no game with images: /img is off")
+        self.assertEqual(cfg.client_id, OPENDORF)
 
 
 if __name__ == "__main__":

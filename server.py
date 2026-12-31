@@ -1,6 +1,15 @@
-"""wunderkammer-activity: the small service behind Wunderkammer's Discord Activity.
+"""wunderkammer-activity: the small service behind the ingmmo.com games' Discord Activities.
 
-Discord's proxy maps https://<app id>.discordsays.com/.proxy/wk/... here (URL mapping `/wk`). Routes:
+It began as Wunderkammer's, and serves any number of Discord applications (one per game: each
+Activity is an application of its own). Each game's Discord proxy maps
+https://<app id>.discordsays.com/.proxy/<prefix>/... here (Wunderkammer's URL mapping is `/wk`).
+
+Which application a request is for (README.md, *Several games*): the Origin
+`https://<app id>.discordsays.com` that Discord's proxy forwards; without an Origin, the body's
+`"app": "<app id>"`; without either, the first application (Wunderkammer). Every application has
+its own client secret, its own allowed origins, its own rooms and its own rate limits.
+
+Routes:
 
   POST /token   {"code"}                 the OAuth2 code from the SDK's authorize() for an access
                                           token (Discord's /oauth2/token, with the client secret
@@ -43,25 +52,94 @@ def env(name: str, default: str) -> str:
     return v if v not in (None, "") else default
 
 
-class Config:
-    def __init__(self) -> None:
-        self.addr = env("WK_ADDR", "0.0.0.0:8080")
-        self.client_id = env("WK_CLIENT_ID", APP_ID)
-        self.secret_file = env("WK_CLIENT_SECRET_FILE", "/run/secrets/discord_wunderkammer_secret")
-        self.discord_api = env("WK_DISCORD_API", "https://discord.com/api/v10").rstrip("/")
-        # Pages that may POST here: the Activity's own origin (Discord's proxy keeps the browser's
-        # Origin). Requests without an Origin (curl, tests) are let through to the checks below.
-        self.origins = {o.strip().rstrip("/") for o in env("WK_ORIGINS", f"https://{APP_ID}.discordsays.com").split(",") if o.strip()}
-        self.img_max = int(env("WK_IMG_MAX_BYTES", str(8 * 1024 * 1024)))
-        self.img_cache = int(env("WK_IMG_CACHE_BYTES", str(64 * 1024 * 1024)))
-        self.img = env("WK_IMG", "on") != "off"
-        self.room_ttl = int(env("WK_ROOM_TTL", str(12 * 3600)))
-        self.lease = int(env("WK_LEASE_SECONDS", "45"))
-        self.max_rooms = int(env("WK_MAX_ROOMS", "20000"))
+APP_RE = re.compile(r"^[A-Za-z0-9_]{1,40}$")   # a Discord application id (digits; a placeholder in tests)
+
+
+class App:
+    """One Discord application (one game's Activity): its id, client secret, origins, images."""
+
+    def __init__(self, app_id: str, secret_file: str, origins: set[str] | None = None, img: bool = False) -> None:
+        self.id = app_id
+        self.client_id = app_id
+        self.secret_file = secret_file
+        # Pages that may POST here for it: the Activity's own origin (Discord's proxy keeps the
+        # browser's Origin).
+        self.origins = origins if origins is not None else {f"https://{app_id}.discordsays.com"}
+        self.img = img
 
     def secret(self) -> str:
         with open(self.secret_file, encoding="utf-8") as f:
             return f.read().strip()
+
+
+def parse_apps(text: str) -> list[App]:
+    """WK_APPS: `<app id>:<secret file>[:img]`, comma-separated; `img` lets it use GET /img."""
+    apps = []
+    for entry in (e.strip() for e in text.split(",")):
+        if not entry:
+            continue
+        parts = entry.split(":")
+        if len(parts) < 2 or not APP_RE.match(parts[0]) or not parts[1]:
+            raise ValueError(f"WK_APPS: {entry!r} is not <app id>:<secret file>[:img]")
+        flags = set(parts[2:])
+        if flags - {"img"}:
+            raise ValueError(f"WK_APPS: unknown flag in {entry!r} (only img)")
+        if any(a.id == parts[0] for a in apps):
+            raise ValueError(f"WK_APPS: {parts[0]} twice")
+        apps.append(App(parts[0], parts[1], img="img" in flags))
+    if not apps:
+        raise ValueError("WK_APPS names no application")
+    return apps
+
+
+class Config:
+    def __init__(self) -> None:
+        self.addr = env("WK_ADDR", "0.0.0.0:8080")
+        self.discord_api = env("WK_DISCORD_API", "https://discord.com/api/v10").rstrip("/")
+        # Requests without an Origin (curl, tests) are let through to the checks below.
+        origins = {o.strip().rstrip("/") for o in env("WK_ORIGINS", "").split(",") if o.strip()}
+        if os.environ.get("WK_APPS"):
+            # Several games. WK_ORIGINS, if set, adds origins to the first (Wunderkammer).
+            self.apps = parse_apps(os.environ["WK_APPS"])
+            self.apps[0].origins |= origins
+        else:
+            # One game, as the service began (Wunderkammer): WK_CLIENT_ID, WK_CLIENT_SECRET_FILE, WK_ORIGINS.
+            cid = env("WK_CLIENT_ID", APP_ID)
+            self.apps = [App(cid, env("WK_CLIENT_SECRET_FILE", "/run/secrets/discord_wunderkammer_secret"),
+                             origins or {f"https://{cid}.discordsays.com"}, img=True)]
+        self.img_max = int(env("WK_IMG_MAX_BYTES", str(8 * 1024 * 1024)))
+        self.img_cache = int(env("WK_IMG_CACHE_BYTES", str(64 * 1024 * 1024)))
+        self.img = env("WK_IMG", "on") != "off" and any(a.img for a in self.apps)
+        self.room_ttl = int(env("WK_ROOM_TTL", str(12 * 3600)))
+        self.lease = int(env("WK_LEASE_SECONDS", "45"))
+        self.max_rooms = int(env("WK_MAX_ROOMS", "20000"))
+
+    # The first application's settings, as the one-game service had them (tests, the log line).
+    @property
+    def client_id(self) -> str:
+        return self.apps[0].client_id
+
+    @property
+    def secret_file(self) -> str:
+        return self.apps[0].secret_file
+
+    @secret_file.setter
+    def secret_file(self, v: str) -> None:
+        self.apps[0].secret_file = v
+
+    @property
+    def origins(self) -> set[str]:
+        return set().union(*(a.origins for a in self.apps))
+
+    def secret(self) -> str:
+        return self.apps[0].secret()
+
+    def app_by_id(self, app_id) -> App | None:
+        return next((a for a in self.apps if a.id == app_id), None)
+
+    def app_by_origin(self, origin: str) -> App | None:
+        o = origin.rstrip("/")
+        return next((a for a in self.apps if o in a.origins), None)
 
 
 # The hosts the game's works' images come from (data/artworks*.json, `image_url`), each with the
@@ -262,7 +340,12 @@ def fetch_image(url: str, cfg: Config):
     return 508, "too many redirects", None
 
 
-def make_handler(cfg: Config, rooms: Rooms, who: Who, images: Images):
+def make_handler(cfg: Config, rooms, who: Who, images: Images):
+    # Every application its own calls' rooms (two games never share one), and its own limits.
+    if isinstance(rooms, Rooms):
+        rooms = {cfg.apps[0].id: rooms}
+    for a in cfg.apps:
+        rooms.setdefault(a.id, Rooms(cfg.room_ttl, cfg.lease, cfg.max_rooms))
     token_limit = Limiter(30)
     room_limit = Limiter(240)
     img_limit = Limiter(600)
@@ -303,9 +386,21 @@ def make_handler(cfg: Config, rooms: Rooms, who: Who, images: Images):
                 return None
             return v if isinstance(v, dict) else None
 
-        def origin_ok(self) -> bool:
+        def which_app(self, b: dict | None):
+            """The application a POST is for: by its Origin, else the body's `app`, else the first.
+            Returns (app, None) or (None, (status, error))."""
             o = self.headers.get("Origin")
-            return o is None or o.rstrip("/") in cfg.origins
+            named = (b or {}).get("app")
+            if named is not None and (not isinstance(named, str) or not cfg.app_by_id(named)):
+                return None, (400, "which game?")
+            if o is not None:
+                app = cfg.app_by_origin(o)
+                if not app:
+                    return None, (403, "this page may not call here")
+                if named is not None and named != app.id:
+                    return None, (400, "which game?")
+                return app, None
+            return (cfg.app_by_id(named) if named else cfg.apps[0]), None
 
         # ------------------------------------------------------------------ routes
 
@@ -321,32 +416,36 @@ def make_handler(cfg: Config, rooms: Rooms, who: Who, images: Images):
 
         def do_POST(self):
             path = urllib.parse.urlsplit(self.path).path
-            if not self.origin_ok():
+            o = self.headers.get("Origin")
+            if o is not None and not cfg.app_by_origin(o):
                 return self.json(403, {"error": "this page may not call here"})
+            if path not in ("/token", "/room"):
+                return self.json(404, {"error": "not found"})
+            b = self.body()
+            app, err = self.which_app(b)
+            if err:
+                return self.json(err[0], {"error": err[1]})
             if path == "/token":
-                return self.token()
-            if path == "/room":
-                return self.room()
-            self.json(404, {"error": "not found"})
+                return self.token(app, b)
+            return self.room(app, b)
 
         def do_PUT(self):
             self.json(405, {"error": "method not allowed"})
 
         do_DELETE = do_PATCH = do_PUT
 
-        def token(self):
-            if not token_limit.ok(self.client()):
+        def token(self, app: App, b: dict | None):
+            if not token_limit.ok(f"{app.id} {self.client()}"):
                 return self.json(429, {"error": "slow down"})
-            b = self.body()
             code = (b or {}).get("code")
             if not isinstance(code, str) or not CODE_RE.match(code):
                 return self.json(400, {"error": "which code?"})
             try:
-                secret = cfg.secret()
+                secret = app.secret()
             except OSError:
                 return self.json(503, {"error": "the exchange is not configured"})
             form = urllib.parse.urlencode({
-                "client_id": cfg.client_id, "client_secret": secret,
+                "client_id": app.client_id, "client_secret": secret,
                 "grant_type": "authorization_code", "code": code,
             }).encode()
             req = urllib.request.Request(f"{cfg.discord_api}/oauth2/token", data=form, method="POST", headers={
@@ -363,23 +462,28 @@ def make_handler(cfg: Config, rooms: Rooms, who: Who, images: Images):
             # The access token only: the refresh token stays nowhere (the Activity asks again next time).
             self.json(200, {k: t[k] for k in ("access_token", "token_type", "expires_in", "scope") if k in t})
 
-        def room(self):
-            if not room_limit.ok(self.client()):
+        def room(self, app: App, b: dict | None):
+            if not room_limit.ok(f"{app.id} {self.client()}"):
                 return self.json(429, {"error": "slow down"})
             auth = self.headers.get("Authorization", "")
             if not auth.startswith("Bearer ") or len(auth) > 300:
                 return self.json(401, {"error": "sign in with Discord first"})
-            b = self.body()
             if b is None or not isinstance(b.get("room"), str) or not ROOM_RE.match(b["room"]):
                 return self.json(400, {"error": "which room?"})
             user = who(auth[len("Bearer "):].strip())
             if not user:
                 return self.json(401, {"error": "sign in with Discord first"})
-            self.json(200, rooms.handle(b["room"], user, b))
+            self.json(200, rooms[app.id].handle(b["room"], user, b))
 
         def image(self, rest: str, query: str):
             if not cfg.img:
                 return self.json(404, {"error": "not found"})
+            # A page of a game whose application has no images (its Origin or Referer says so).
+            src = self.headers.get("Origin") or self.headers.get("Referer") or ""
+            u = urllib.parse.urlsplit(src)
+            asker = cfg.app_by_origin(f"{u.scheme}://{u.netloc}") if u.netloc else None
+            if asker and not asker.img:
+                return self.json(403, {"error": "this game has no images here"})
             if not img_limit.ok(self.client()):
                 return self.json(429, {"error": "slow down"})
             host, _, path = rest.partition("/")
@@ -408,14 +512,15 @@ def make_handler(cfg: Config, rooms: Rooms, who: Who, images: Images):
 def serve(cfg: Config | None = None) -> ThreadingHTTPServer:
     cfg = cfg or Config()
     host, _, port = cfg.addr.rpartition(":")
-    httpd = ThreadingHTTPServer((host or "0.0.0.0", int(port)), make_handler(cfg, Rooms(cfg.room_ttl, cfg.lease, cfg.max_rooms), Who(cfg.discord_api), Images(cfg.img_cache)))
+    rooms = {a.id: Rooms(cfg.room_ttl, cfg.lease, cfg.max_rooms) for a in cfg.apps}
+    httpd = ThreadingHTTPServer((host or "0.0.0.0", int(port)), make_handler(cfg, rooms, Who(cfg.discord_api), Images(cfg.img_cache)))
     httpd.daemon_threads = True
     return httpd
 
 
 if __name__ == "__main__":
     c = Config()
-    print(f"wunderkammer-activity on {c.addr}; client {c.client_id}; Discord API {c.discord_api}; "
-          f"secret {'present' if os.path.exists(c.secret_file) else 'MISSING'}; origins {', '.join(sorted(c.origins))}; "
-          f"images {'on' if c.img else 'off'}", flush=True)
+    apps = "; ".join(f"app {a.id} (secret {'present' if os.path.exists(a.secret_file) else 'MISSING'}, "
+                     f"origins {', '.join(sorted(a.origins))}{', images' if a.img else ''})" for a in c.apps)
+    print(f"wunderkammer-activity on {c.addr}; Discord API {c.discord_api}; {apps}; images {'on' if c.img else 'off'}", flush=True)
     serve(c).serve_forever()
