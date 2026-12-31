@@ -1,0 +1,50 @@
+# wunderkammer-activity at https://wk-activity.fantasymaps.org (Docker Swarm + Traefik), reached by
+# Wunderkammer's Discord Activity through Discord's proxy (URL mapping /wk). DEPLOY.md has the steps.
+#
+# The client secret is a Docker secret, created once by hand from the file the user keeps:
+#   docker secret create discord_wunderkammer_secret /root/secrets/discord_wunderkammer_secret
+#   docker build -t wunderkammer-activity:$(git rev-parse --short HEAD) .
+#   WK_IMAGE=wunderkammer-activity:<sha> docker stack deploy -c stack.yml wunderkammer-activity
+version: "3.8"
+
+services:
+  web:
+    image: ${WK_IMAGE:-wunderkammer-activity:latest}
+    environment:
+      WK_CLIENT_ID: "1588084298362261668"
+      WK_CLIENT_SECRET_FILE: /run/secrets/discord_wunderkammer_secret
+      # Pages that may POST /token and /room: the Activity's own origin, as Discord's proxy forwards it.
+      WK_ORIGINS: https://1588084298362261668.discordsays.com
+      # The image proxy (GET /img/<host>/<path>, allowlisted hosts only): "off" turns it off.
+      WK_IMG: ${WK_IMG:-on}
+    secrets:
+      - discord_wunderkammer_secret
+    networks:
+      - traefik-public
+    deploy:
+      replicas: 1            # the calls' rooms are kept in memory: one process
+      restart_policy:
+        condition: any
+        delay: 5s
+      update_config:
+        order: stop-first
+        failure_action: rollback
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.5"
+      labels:
+        - traefik.enable=true
+        - traefik.docker.network=traefik-public
+        - traefik.http.routers.wk-activity.rule=Host(`wk-activity.fantasymaps.org`)
+        - traefik.http.routers.wk-activity.entrypoints=websecure
+        - traefik.http.routers.wk-activity.tls.certresolver=basic
+        - traefik.http.services.wk-activity.loadbalancer.server.port=8080
+
+networks:
+  traefik-public:
+    external: true
+
+secrets:
+  discord_wunderkammer_secret:
+    external: true
